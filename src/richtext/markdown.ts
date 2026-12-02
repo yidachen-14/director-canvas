@@ -118,6 +118,9 @@ interface Frame { type: string; attrs: Record<string, unknown>; content: PMNode[
 const INLINE_HTML_MARK = /^<(\/?)(u|ins|mark|span|font|s|del|strike|b|strong|i|em|sub|sup)\b([^>]*)>$/i;
 
 /** Turn Markdown into a document. Never throws: unknown syntax stays as raw text. */
+/** "&nbsp;" as Markdown reads it: the stored form of a blank line. */
+const BLANK_LINE = '\u00a0';
+
 export function parseMarkdown(text: string): PMNode {
   const src = text.replace(/\r\n?/g, '\n');
   const lines = src.split('\n');
@@ -155,7 +158,10 @@ export function parseMarkdown(text: string): PMNode {
             nodes.length = 0;
           }
         }
-        push(schema.nodes.paragraph.create(null, nodes.filter(Boolean)));
+        // "&nbsp;" alone on a line is a blank line the user typed (see the paragraph serializer).
+        const kept = nodes.filter(Boolean);
+        const blank = kept.length === 1 && kept[0].isText && kept[0].text === BLANK_LINE;
+        push(schema.nodes.paragraph.create(null, blank ? [] : kept));
         break;
       }
       case 'heading_open': {
@@ -366,6 +372,14 @@ const serializer = new MarkdownSerializer({
   doc: (state, node) => state.renderContent(node),
   paragraph: (state, node) => {
     if (node.attrs.align) { alignedBlock(state, node); return; }
+    // An empty line the user typed. Markdown would merge several of them into one paragraph
+    // break (and drop them when the card is redrawn from the file), so each is kept as "&nbsp;",
+    // which Obsidian, the core Canvas included, shows as a blank line. Not inside list items.
+    if (node.content.size === 0 && !/^\s+$/.test((state as unknown as { delim: string }).delim)) {
+      state.write('&nbsp;');
+      state.closeBlock(node);
+      return;
+    }
     state.renderInline(node);
     state.closeBlock(node);
   },
@@ -462,6 +476,10 @@ function backticksFor(node: PMNode, side: number): string {
 
 /** Document to Markdown. */
 export function serializeMarkdown(doc: PMNode): string {
+  // Nothing but empty lines is an empty card, not a stack of blank lines.
+  let blank = true;
+  doc.forEach((n) => { if (n.type !== schema.nodes.paragraph || n.content.size > 0) blank = false; });
+  if (blank) return '';
   return serializer.serialize(doc, { tightLists: true }).replace(/\n+$/, '');
 }
 

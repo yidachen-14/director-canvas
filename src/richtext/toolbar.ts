@@ -19,11 +19,21 @@ export class SelectionToolbar {
   private el: HTMLElement;
   private popup: HTMLElement | null = null;
   private buttons: { el: HTMLElement; active?: (s: EditorState) => boolean }[] = [];
+  /** The mouse is still down in the text: the selection is being made, so the bar waits. */
+  private selecting = false;
+  private offMouse: () => void;
 
   constructor(private view: EditorView, private bounds: () => DOMRect | null) {
     const doc = view.dom.ownerDocument;
     this.el = doc.body.createDiv('vc-format-bar');
     this.el.hide();
+    // Selecting with the mouse: the bar shows once the button is let go, so it never covers the
+    // text still being selected.
+    const down = (e: MouseEvent) => { if (e.button === 0) { this.selecting = true; this.hide(); } };
+    const up = () => { if (!this.selecting) return; this.selecting = false; this.update(); };
+    view.dom.addEventListener('mousedown', down);
+    doc.addEventListener('mouseup', up, true);
+    this.offMouse = () => { view.dom.removeEventListener('mousedown', down); doc.removeEventListener('mouseup', up, true); };
     // Clicking the bar must not take focus (or the selection) from the editor.
     this.el.addEventListener('mousedown', e => { if (!(e.target as HTMLElement).closest('input')) e.preventDefault(); });
     this.el.addEventListener('pointerdown', e => e.stopPropagation());
@@ -89,7 +99,7 @@ export class SelectionToolbar {
     const state = this.view.state;
     const sel = state.selection;
     // A dragged selection or ⌘A (which selects the whole text as one block).
-    const show = this.view.hasFocus() && (sel instanceof TextSelection || sel instanceof AllSelection) && !sel.empty && this.view.editable;
+    const show = !this.selecting && this.view.hasFocus() && (sel instanceof TextSelection || sel instanceof AllSelection) && !sel.empty && this.view.editable;
     if (!show) { this.hide(); return; }
     for (const b of this.buttons) if (b.active) b.el.toggleClass('is-active', b.active(state));
     if (this.styleLabel) {
@@ -122,6 +132,7 @@ export class SelectionToolbar {
   }
 
   destroy(): void {
+    this.offMouse();
     this.closePopup();
     this.el.remove();
   }

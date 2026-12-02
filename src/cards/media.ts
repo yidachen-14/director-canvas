@@ -220,6 +220,9 @@ class MediaCard implements CardHandle {
   private fitDescription(): void {
     // Not laid out (a board in a background tab): everything measures 0, so wait until it shows.
     if (!this.el.getClientRects().length) return;
+    // The plugin's styles not applied yet (right after the plugin loads): the bar and the description
+    // measure far taller unstyled. The resize observer runs again once the styles apply.
+    if (getComputedStyle(this.el).display !== 'flex') return;
     const ctrl = this.el.querySelector<HTMLElement>(':scope > .vc-video-ctrl');
     const h = (this.desc.isShown() ? Math.ceil(this.desc.offsetHeight) : 0) + (this.linkBar.isShown() ? Math.ceil(this.linkBar.offsetHeight) : 0)
       + (ctrl && ctrl.isShown() ? Math.ceil(ctrl.offsetHeight) : 0);
@@ -228,8 +231,11 @@ class MediaCard implements CardHandle {
     const counted = Number(n.vc?.descH) || 0;
     const ctrlH = ctrl && ctrl.isShown() ? Math.ceil(ctrl.offsetHeight) : 0;
     const ctrlNew = ctrlH > 0 && !n.vc?.ctrlIn;
-    // Cards laid out with the earlier one-row bar (about 29px) keep their size when the bar changes.
-    const ctrlResized = ctrlH > 0 && !!n.vc?.ctrlIn && (Number(n.vc.ctrlH) || LEGACY_CTRL_H) !== ctrlH;
+    // Cards laid out with the earlier one-row bar (about 29px, no vc.ctrlH yet) keep their size once
+    // when they get the two-row bar. Only that one-time migration narrows a card: after it, the bar
+    // growing (it wraps on a narrow card) only changes the height like the description does, or each
+    // narrowing would wrap the bar further and shrink the card again and again.
+    const ctrlResized = ctrlH > 0 && !!n.vc?.ctrlIn && !n.vc.ctrlH && LEGACY_CTRL_H !== ctrlH;
     if (h === counted && !ctrlNew && !ctrlResized) return;
     n.vc = { ...(n.vc ?? {}) };
     const loaded = this.ctx.board.loadedIds.has(n.id);

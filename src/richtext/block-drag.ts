@@ -10,49 +10,56 @@ import { t } from '../i18n';
 /** A draggable unit: a top-level block, or one list item. */
 export interface Block { pos: number; node: PMNode; dom: HTMLElement; listType: PMNode['type'] | null; }
 
-function blockFromPos(view: EditorView, pos: number): Block | null {
-  const doc = view.state.doc;
-  const $pos = doc.resolve(Math.min(Math.max(pos, 0), doc.content.size));
-  for (let d = $pos.depth; d > 0; d--) {
-    const node = $pos.node(d);
+/** Every block a handle can move: the top-level blocks (a list counts by its items) and the list items at any depth. */
+function draggableBlocks(view: EditorView): (Block & { depth: number })[] {
+  const out: (Block & { depth: number })[] = [];
+  view.state.doc.descendants((node, pos, parent) => {
     if (node.type === schema.nodes.list_item) {
-      const dom = view.nodeDOM($pos.before(d)) as HTMLElement | null;
-      return dom ? { pos: $pos.before(d), node, dom, listType: $pos.node(d - 1).type } : null;
+      const dom = view.nodeDOM(pos) as HTMLElement | null;
+      if (dom) out.push({ pos, node, dom, listType: parent?.type ?? null, depth: view.state.doc.resolve(pos).depth });
+      return true;
     }
-  }
-  if ($pos.depth >= 1) {
-    const dom = view.nodeDOM($pos.before(1)) as HTMLElement | null;
-    return dom ? { pos: $pos.before(1), node: $pos.node(1), dom, listType: null } : null;
-  }
-  // Between blocks or on an atom block at the top level.
-  const after = $pos.nodeAfter;
-  if (after && after.isBlock) {
-    const dom = view.nodeDOM($pos.pos) as HTMLElement | null;
-    return dom ? { pos: $pos.pos, node: after, dom, listType: null } : null;
-  }
-  return null;
+    if (parent !== view.state.doc) return node.isBlock && !node.isTextblock;
+    if (node.type === schema.nodes.bullet_list || node.type === schema.nodes.ordered_list) return true;
+    const dom = view.nodeDOM(pos) as HTMLElement | null;
+    if (dom) out.push({ pos, node, dom, listType: null, depth: 0 });
+    return false;
+  });
+  return out;
 }
 
-/** The block under a screen point, looking from the content's left edge so margins still hit. */
-export function blockAtPoint(view: EditorView, clientX: number, clientY: number): Block | null {
-  const r = view.dom.getBoundingClientRect();
-  const x = Math.min(Math.max(clientX, r.left + 24), r.right - 4);
-  const hit = view.posAtCoords({ left: x, top: clientY });
-  if (!hit) return null;
-  if (hit.inside >= 0) {
-    const node = view.state.doc.nodeAt(hit.inside);
-    if (node && node.isBlock && node.isAtom) {
-      const b = blockFromPos(view, hit.inside + 1);
-      if (b && b.node === node) return b;
-      const dom = view.nodeDOM(hit.inside) as HTMLElement | null;
-      if (dom) {
-        const $p = view.state.doc.resolve(hit.inside);
-        void $p;
-        return { pos: hit.inside, node, dom, listType: null };
-      }
+/**
+ * The block on the line at a screen height, wherever across the card the
+ * pointer is: an indented (nested) item is found as itself, not as the item
+ * it sits in. Between blocks, the nearest one.
+ */
+export function blockAtPoint(view: EditorView, _clientX: number, clientY: number): Block | null {
+  let best: (Block & { depth: number }) | null = null, bestD = Infinity;
+  for (const b of draggableBlocks(view)) {
+    const r = b.dom.getBoundingClientRect();
+    if (!r.height) continue;
+    // Inside an item, only its own lines count, not the items nested under it.
+    let bottom = r.bottom;
+    if (b.listType) {
+      const nested = Array.from(b.dom.children).find(c => c.matches('ul, ol'));
+      if (nested) bottom = nested.getBoundingClientRect().top;
     }
+    const d = clientY < r.top ? r.top - clientY : clientY >= bottom ? clientY - bottom + 0.5 : 0;
+    if (d < bestD || (d === bestD && best && b.depth > best.depth)) { best = b; bestD = d; }
   }
-  return blockFromPos(view, hit.pos);
+  if (!best || bestD > 40) return null;
+  return { pos: best.pos, node: best.node, dom: best.dom, listType: best.listType };
+}
+
+/** Where a block's first line is on screen (its top and bottom). */
+export function firstLineOf(view: EditorView, b: Block): { top: number; bottom: number } {
+  let pos = b.pos, node: PMNode | null = b.node;
+  while (node && !node.isTextblock && !node.isAtom && node.firstChild) { pos += 1; node = node.firstChild; }
+  if (node && node.isTextblock) {
+    try { const c = view.coordsAtPos(pos + 1); if (c.bottom > c.top) return { top: c.top, bottom: c.bottom }; } catch { /* fall back */ }
+  }
+  const r = b.dom.getBoundingClientRect();
+  return { top: r.top, bottom: r.top + Math.min(r.height, 24) };
 }
 
 export interface BlockDragHost {
@@ -74,31 +81,65 @@ export function attachBlockHandles(rich: RichText, host: HTMLElement, dragHost: 
   handle.hide();
   let current: Block | null = null;
 
+  // A card without a frame (plain Text) has no margin to hold it: the handle sits just outside.
+  const outside = !!host.closest('.vc-rc-text');
   const place = (b: Block) => {
     const or = overlay.getBoundingClientRect();
     const br = b.dom.getBoundingClientRect();
     const cr = host.getBoundingClientRect();
-    // In a column just left of the card, level with the block's first line.
-    const lineH = Math.min(br.height, 26);
-    handle.style.top = `${br.top - or.top + lineH / 2 - 11}px`;
-    handle.style.left = `${cr.left - 18 - or.left}px`;
+    const hw = handle.offsetWidth || 18, hh = handle.offsetHeight || 26;
+    // Centred on the block's first line, in the card's left margin (the same column for paragraphs
+    // and list items; a nested item's handle moves right by its indent).
+    const line = firstLineOf(rich.view, b);
+    const margin = rich.view.dom.getBoundingClientRect().left + (parseFloat(getComputedStyle(rich.view.dom).paddingLeft) || 0) * (cr.width / Math.max(1, host.offsetWidth)) - cr.left;
+    let indent = 0;
+    if (b.listType) {
+      const outer = b.dom.closest('.ProseMirror > ul, .ProseMirror > ol')?.firstElementChild;
+      if (outer && outer !== b.dom) indent = br.left - outer.getBoundingClientRect().left;
+    }
+    const x = (outside ? cr.left - hw - 2 : cr.left + Math.max(2, (margin - hw) / 2)) + indent;
+    handle.style.top = `${(line.top + line.bottom) / 2 - or.top - hh / 2}px`;
+    handle.style.left = `${x - or.left}px`;
     handle.show();
   };
 
-  const onMove = (e: PointerEvent) => {
-    if (e.buttons) return;
+  let last: { clientX: number; clientY: number } | null = null;
+  const show = (at: { clientX: number; clientY: number }) => {
     if (dragHost.active && !dragHost.active()) { handle.hide(); current = null; return; }
-    const b = blockAtPoint(rich.view, e.clientX, e.clientY);
+    const b = blockAtPoint(rich.view, at.clientX, at.clientY);
     if (!b) { handle.hide(); current = null; return; }
     current = b;
     place(b);
   };
+  const onMove = (e: PointerEvent) => {
+    last = { clientX: e.clientX, clientY: e.clientY };
+    if (e.buttons) return;
+    show(last);
+  };
+  // Clicking the card selects it: the handle shows at once on the line under the pointer. The board
+  // captures the pointer while pressed, so the release is heard on the document.
+  const doc = host.ownerDocument;
+  // (After the board has finished handling the click and selected the card.)
+  // An unselected card does not get pointer moves (the board does), so the release itself says where.
+  const onUp = (e: PointerEvent) => {
+    const at = { clientX: e.clientX, clientY: e.clientY };
+    window.setTimeout(() => {
+      const r = host.getBoundingClientRect();
+      if (at.clientX < r.left || at.clientX > r.right || at.clientY < r.top || at.clientY > r.bottom) return;
+      last = at;
+      show(at);
+    }, 80);
+  };
   const onLeave = (e: PointerEvent) => {
     const to = e.relatedTarget as Node | null;
     if (to && (host.contains(to) || handle.contains(to))) return;
+    // A press on the card: the board takes the pointer, which reads as leaving. Not a real leave.
+    if (e.buttons) { handle.hide(); return; }
+    last = null;
     handle.hide();
   };
   host.addEventListener('pointermove', onMove);
+  doc.addEventListener('pointerup', onUp, true);
   host.addEventListener('pointerleave', onLeave);
   handle.addEventListener('pointerleave', (e) => {
     const to = e.relatedTarget as Node | null;
@@ -117,6 +158,7 @@ export function attachBlockHandles(rich: RichText, host: HTMLElement, dragHost: 
 
   return () => {
     host.removeEventListener('pointermove', onMove);
+    doc.removeEventListener('pointerup', onUp, true);
     host.removeEventListener('pointerleave', onLeave);
     handle.remove();
   };

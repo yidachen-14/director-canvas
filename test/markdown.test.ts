@@ -44,3 +44,16 @@ describe('markdown round trip', () => {
     expect(rt('a [draft] note')).toBe('a [draft] note');
   });
 });
+
+describe('blank lines', () => {
+  const blanks = (md: string) => { const out: boolean[] = []; parseMarkdown(md).forEach(n => out.push(n.content.size === 0)); return out; };
+  it('keeps every empty line typed between paragraphs', () => {
+    const md = 'One\n\n&nbsp;\n\n&nbsp;\n\nTwo';
+    expect(blanks(md)).toEqual([false, true, true, false]);
+    expect(serializeMarkdown(parseMarkdown(md))).toBe(md);
+  });
+  it('leaves lists alone and an all-empty card empty', () => {
+    expect(serializeMarkdown(parseMarkdown('- [ ] '))).not.toContain('&nbsp;');
+    expect(serializeMarkdown(parseMarkdown(''))).toBe('');
+  });
+});
